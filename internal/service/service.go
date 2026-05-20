@@ -1,0 +1,431 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"mime"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"reelvault/internal/ai"
+	"reelvault/internal/config"
+	"reelvault/internal/domain"
+	"reelvault/internal/downloader"
+	"reelvault/internal/embed"
+	"reelvault/internal/ingest"
+	"reelvault/internal/media"
+	"reelvault/internal/store"
+	"reelvault/internal/transcribe"
+)
+
+type Service struct {
+	cfg         config.Config
+	store       *store.PostgresStore
+	storage     *store.ObjectStorage
+	downloader  *downloader.Client
+	media       *media.Client
+	transcriber *transcribe.AssemblyAIClient
+	embedder    *embed.Client
+	llm         ai.LLMClient
+}
+
+func New(cfg config.Config, pgStore *store.PostgresStore, objectStorage *store.ObjectStorage, downloaderClient *downloader.Client, mediaClient *media.Client, transcriber *transcribe.AssemblyAIClient, embedder *embed.Client, llm ai.LLMClient) *Service {
+	return &Service{
+		cfg:         cfg,
+		store:       pgStore,
+		storage:     objectStorage,
+		downloader:  downloaderClient,
+		media:       mediaClient,
+		transcriber: transcriber,
+		embedder:    embedder,
+		llm:         llm,
+	}
+}
+
+func (s *Service) HandleIncomingText(ctx context.Context, telegramUserID int64, text string) (string, error) {
+	user, err := s.store.EnsureUser(ctx, telegramUserID)
+	if err != nil {
+		return "", err
+	}
+	reelURL, ok := ingest.ExtractInstagramURL(text)
+	if !ok {
+		return "Send an Instagram Reel URL or use /find, /ask, /recent, /item, /note.", nil
+	}
+	canonical, err := ingest.NormalizeInstagramURL(reelURL)
+	if err != nil {
+		return "", err
+	}
+
+	item, exists, err := s.store.CreateMediaItemIfNotExists(ctx, user.ID, reelURL, canonical)
+	if err != nil {
+		return "", err
+	}
+	if exists {
+		return fmt.Sprintf("Already saved: %s\nStatus: %s / %s / %s", item.ID, item.DownloadStatus, item.TranscriptStatus, item.IndexStatus), nil
+	}
+	if err := s.store.EnqueueJob(ctx, item.ID, domain.JobKindIngest); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Saved %s and queued for processing.", item.ID), nil
+}
+
+func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, command, args string) (string, error) {
+	user, err := s.store.EnsureUser(ctx, telegramUserID)
+	if err != nil {
+		return "", err
+	}
+	switch command {
+	case "/find":
+		return s.find(ctx, user.ID, args)
+	case "/recent":
+		return s.recent(ctx, user.ID)
+	case "/item":
+		return s.item(ctx, user.ID, args)
+	case "/note":
+		return s.note(ctx, user.ID, args)
+	case "/ask":
+		return s.ask(ctx, user.ID, args)
+	default:
+		return "Unknown command.", nil
+	}
+}
+
+func (s *Service) ProcessJob(ctx context.Context, job domain.Job) error {
+	switch job.Kind {
+	case domain.JobKindIngest:
+		return s.processIngestJob(ctx, job)
+	case domain.JobKindReindex:
+		return s.processReindexJob(ctx, job.MediaItemID)
+	default:
+		return fmt.Errorf("unsupported job kind: %s", job.Kind)
+	}
+}
+
+func (s *Service) processIngestJob(ctx context.Context, job domain.Job) error {
+	item, err := s.store.GetMediaItem(ctx, job.MediaItemID)
+	if err != nil {
+		return err
+	}
+
+	tempDir, err := os.MkdirTemp("", "reelvault-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	downloadResult, err := s.downloader.Download(ctx, item.SourceURL, tempDir)
+	if err != nil {
+		if markErr := s.store.MarkDownloadFailed(ctx, item.ID, err.Error()); markErr != nil {
+			return fmt.Errorf("mark download failed after yt-dlp error: %w", markErr)
+		}
+		if embedErr := s.processReindexJob(ctx, item.ID); embedErr != nil {
+			log.Printf("reindex bookmark-only item %s: %v", item.ID, embedErr)
+		}
+		return nil
+	}
+
+	if err := s.store.UpdateMediaMetadata(ctx, item.ID, downloadResult.Metadata.Uploader, downloadResult.Metadata.Description, downloadResult.Metadata.Timestamp); err != nil {
+		return err
+	}
+
+	videoKey := ""
+	if s.cfg.MediaRetentionMode == "all" {
+		videoKey = filepath.ToSlash(filepath.Join("media", item.ID, "source"+filepath.Ext(downloadResult.VideoPath)))
+		if err := s.storage.UploadFile(ctx, videoKey, downloadResult.VideoPath, contentTypeForPath(downloadResult.VideoPath)); err != nil {
+			return err
+		}
+	}
+	if err := s.store.MarkDownloadSuccess(ctx, item.ID, videoKey, downloadResult.FileSize); err != nil {
+		return err
+	}
+
+	wavPath := filepath.Join(tempDir, "audio.wav")
+	if err := s.media.ConvertToPCM16K(ctx, downloadResult.VideoPath, wavPath); err != nil {
+		return err
+	}
+
+	if s.cfg.MediaRetentionMode == "all" || s.cfg.MediaRetentionMode == "audio" {
+		audioKey := filepath.ToSlash(filepath.Join("media", item.ID, "audio.wav"))
+		if err := s.storage.UploadFile(ctx, audioKey, wavPath, "audio/wav"); err != nil {
+			return err
+		}
+		if err := s.store.SaveAudioObjectKey(ctx, item.ID, audioKey); err != nil {
+			return err
+		}
+	}
+
+	transcription, err := s.transcriber.TranscribeFile(ctx, wavPath)
+	if err != nil {
+		_ = s.store.MarkTranscriptFailed(ctx, item.ID)
+		return err
+	}
+
+	if err := s.store.SaveTranscript(ctx, item.ID, domain.Transcript{
+		MediaItemID:   item.ID,
+		Provider:      "assemblyai",
+		ProviderJobID: transcription.ProviderJobID,
+		FullText:      transcription.Text,
+		Segments:      transcription.Segments,
+		LanguageCode:  transcription.LanguageCode,
+	}); err != nil {
+		return err
+	}
+
+	if err := s.enrichItem(ctx, item.ID, transcription.Text); err != nil {
+		log.Printf("llm enrichment failed for item %s: %v", item.ID, err)
+	}
+
+	return s.processReindexJob(ctx, item.ID)
+}
+
+func (s *Service) enrichItem(ctx context.Context, mediaItemID, transcript string) error {
+	item, err := s.store.GetMediaItem(ctx, mediaItemID)
+	if err != nil {
+		return err
+	}
+	notes, err := s.store.GetNotesText(ctx, mediaItemID)
+	if err != nil {
+		return err
+	}
+	enrichment, err := ai.EnrichReel(ctx, s.llm, ai.EnrichmentInput{
+		Caption:    item.PlatformCaption,
+		Transcript: transcript,
+		Notes:      notes,
+	})
+	if err != nil {
+		return err
+	}
+	return s.store.SaveEnrichment(ctx, mediaItemID, enrichment, map[string]any{
+		"provider": "llm",
+		"model":    s.cfg.LLMModel,
+	})
+}
+
+func (s *Service) processReindexJob(ctx context.Context, mediaItemID string) error {
+	document, err := s.store.BuildEmbeddingDocument(ctx, mediaItemID)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(document) == "" {
+		return s.store.UpdateIndexStatus(ctx, mediaItemID, domain.IndexStatusSkipped, domain.TextQualityLow)
+	}
+
+	embedding, err := s.embedder.Embed(ctx, document)
+	if err != nil {
+		_ = s.store.UpdateIndexStatus(ctx, mediaItemID, domain.IndexStatusFailed, domain.TextQualityLow)
+		return err
+	}
+
+	quality := domain.TextQualityGood
+	if len(document) < 80 {
+		quality = domain.TextQualityLow
+	}
+	if err := s.store.SaveEmbedding(ctx, mediaItemID, document, embedding); err != nil {
+		return err
+	}
+	return s.store.UpdateIndexStatus(ctx, mediaItemID, domain.IndexStatusIndexed, quality)
+}
+
+func (s *Service) find(ctx context.Context, userID, query string) (string, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "Usage: /find your search text", nil
+	}
+	embedding, err := s.embedder.Embed(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	results, err := s.store.SearchSimilar(ctx, userID, embedding, 5)
+	if err != nil {
+		return "", err
+	}
+	if len(results) == 0 {
+		return "No results found.", nil
+	}
+	lines := []string{"Results:"}
+	for _, result := range results {
+		lines = append(lines, fmt.Sprintf(
+			"%s | %.3f | %s\n%s",
+			result.Item.ID,
+			result.Score,
+			result.Item.DownloadStatus,
+			trimForTelegram(result.Snippet, 140),
+		))
+	}
+	return strings.Join(lines, "\n\n"), nil
+}
+
+func (s *Service) ask(ctx context.Context, userID, question string) (string, error) {
+	question = strings.TrimSpace(question)
+	if question == "" {
+		return "Напиши вопрос после /ask. Например: /ask какие идеи для завтрака я сохраняла?", nil
+	}
+	embedding, err := s.embedder.Embed(ctx, question)
+	if err != nil {
+		return "", err
+	}
+	results, err := s.store.SearchRAGContext(ctx, userID, embedding, s.cfg.RAGTopK)
+	if err != nil {
+		return "", err
+	}
+	if len(results) == 0 {
+		return "Я не нашёл подходящих сохранённых Reels.", nil
+	}
+	contextResult := ai.BuildRAGContext(results, s.cfg.RAGMaxContextChars)
+	if strings.TrimSpace(contextResult.Context) == "" {
+		return "Я не нашёл подходящих сохранённых Reels.", nil
+	}
+
+	payload, err := s.llm.GenerateJSON(ctx, ai.BuildRAGAnswerPrompt(question, contextResult.Context), "rag_answer")
+	if err != nil {
+		log.Printf("rag answer failed: %v", err)
+		return fallbackRAGResults(contextResult.Sources), nil
+	}
+	var parsed struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil || strings.TrimSpace(parsed.Answer) == "" {
+		log.Printf("invalid rag answer: %v", err)
+		return fallbackRAGResults(contextResult.Sources), nil
+	}
+	answer := strings.TrimSpace(parsed.Answer)
+	if !containsAnySource(answer, contextResult.Sources) {
+		answer += "\n\nИсточники:\n" + formatSources(contextResult.Sources)
+	}
+	return answer, nil
+}
+
+func (s *Service) recent(ctx context.Context, userID string) (string, error) {
+	items, err := s.store.ListRecent(ctx, userID, 5)
+	if err != nil {
+		return "", err
+	}
+	if len(items) == 0 {
+		return "No saved reels yet.", nil
+	}
+	lines := []string{"Recent items:"}
+	for _, item := range items {
+		lines = append(lines, fmt.Sprintf(
+			"%s | %s / %s / %s\n%s",
+			item.ID,
+			item.DownloadStatus,
+			item.TranscriptStatus,
+			item.IndexStatus,
+			item.CanonicalURL,
+		))
+	}
+	return strings.Join(lines, "\n\n"), nil
+}
+
+func (s *Service) item(ctx context.Context, userID, mediaItemID string) (string, error) {
+	item, err := s.store.GetMediaItem(ctx, strings.TrimSpace(mediaItemID))
+	if err != nil {
+		return "", err
+	}
+	if item.UserID != userID {
+		return "Item not found.", nil
+	}
+	lines := []string{
+		fmt.Sprintf("Item: %s", item.ID),
+		fmt.Sprintf("URL: %s", item.CanonicalURL),
+		fmt.Sprintf("Status: %s / %s / %s", item.DownloadStatus, item.TranscriptStatus, item.IndexStatus),
+		fmt.Sprintf("Text quality: %s", item.TextQuality),
+	}
+	if item.CreatorHandle != "" {
+		lines = append(lines, "Creator: "+item.CreatorHandle)
+	}
+	if item.PlatformCaption != "" {
+		lines = append(lines, "Caption: "+trimForTelegram(item.PlatformCaption, 240))
+	}
+	if item.Summary != "" {
+		lines = append(lines, "Summary: "+trimForTelegram(item.Summary, 300))
+	}
+	if len(item.KeyPoints) > 0 {
+		lines = append(lines, "Key points: "+strings.Join(item.KeyPoints, "; "))
+	}
+	if len(item.Topics) > 0 {
+		lines = append(lines, "Topics: "+strings.Join(item.Topics, ", "))
+	}
+	if item.ContentType != "" {
+		lines = append(lines, "Content type: "+item.ContentType)
+	}
+	if item.Language != "" {
+		lines = append(lines, "Language: "+item.Language)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Service) note(ctx context.Context, userID, args string) (string, error) {
+	parts := strings.SplitN(strings.TrimSpace(args), " ", 2)
+	if len(parts) != 2 {
+		return "Usage: /note <item_id> <text>", nil
+	}
+	mediaItemID := strings.TrimSpace(parts[0])
+	noteText := strings.TrimSpace(parts[1])
+	if noteText == "" {
+		return "Note text cannot be empty.", nil
+	}
+
+	item, err := s.store.GetMediaItem(ctx, mediaItemID)
+	if err != nil {
+		return "", err
+	}
+	if item.UserID != userID {
+		return "Item not found.", nil
+	}
+
+	if err := s.store.SaveUserNote(ctx, userID, mediaItemID, noteText); err != nil {
+		return "", err
+	}
+	if err := s.store.EnqueueJob(ctx, mediaItemID, domain.JobKindReindex); err != nil {
+		return "", err
+	}
+	return "Note saved. Reindex queued.", nil
+}
+
+func contentTypeForPath(path string) string {
+	if contentType := mime.TypeByExtension(filepath.Ext(path)); contentType != "" {
+		return contentType
+	}
+	return "application/octet-stream"
+}
+
+func trimForTelegram(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= limit {
+		return value
+	}
+	return value[:limit-3] + "..."
+}
+
+func fallbackRAGResults(results []domain.RAGSearchResult) string {
+	return "Я нашёл релевантные Reels, но не смог сейчас сгенерировать ответ. Вот ближайшие результаты:\n\n" + formatSources(results)
+}
+
+func formatSources(results []domain.RAGSearchResult) string {
+	lines := make([]string, 0, len(results))
+	for _, result := range results {
+		lines = append(lines, fmt.Sprintf("%s — %s", result.Item.ID, result.Item.CanonicalURL))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func containsAnySource(answer string, results []domain.RAGSearchResult) bool {
+	for _, result := range results {
+		if strings.Contains(answer, result.Item.ID) || strings.Contains(answer, result.Item.CanonicalURL) {
+			return true
+		}
+	}
+	return false
+}
+
+func backoffForAttempts(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 10 * time.Second
+	}
+	return time.Duration(attempt*attempt) * 15 * time.Second
+}

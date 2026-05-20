@@ -1,0 +1,19 @@
+.DS_Store
+.env
+.agents/
+.codex
+docs/
+
+# Go
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Editor
+.idea/
+.vscode/
+
+# Local infra
+docker-data/
