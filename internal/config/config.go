@@ -38,6 +38,7 @@ type Config struct {
 	RAGMaxContextChars     int
 	RAGAnswerMaxTokens     int
 	YTDLPBin               string
+	YTDLPCookiesFile       string
 	FFMPEGBin              string
 	WorkerConcurrency      int
 	MaxVideoDurationSec    int
@@ -77,6 +78,7 @@ func Load() (Config, error) {
 		RAGMaxContextChars:    envInt("RAG_MAX_CONTEXT_CHARS", 12000),
 		RAGAnswerMaxTokens:    envInt("RAG_ANSWER_MAX_TOKENS", 700),
 		YTDLPBin:              env("YT_DLP_BIN", "yt-dlp"),
+		YTDLPCookiesFile:      env("YT_DLP_COOKIES_FILE", ""),
 		FFMPEGBin:             env("FFMPEG_BIN", "ffmpeg"),
 		WorkerConcurrency:     envInt("WORKER_CONCURRENCY", 1),
 		MaxVideoDurationSec:   envInt("MAX_VIDEO_DURATION", 180),

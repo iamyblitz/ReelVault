@@ -53,7 +53,7 @@ func main() {
 		}
 	}
 
-	downloaderClient := downloader.New(cfg.YTDLPBin, cfg.MaxVideoDurationSec, cfg.MaxVideoSizeMB)
+	downloaderClient := downloader.New(cfg.YTDLPBin, cfg.MaxVideoDurationSec, cfg.MaxVideoSizeMB, cfg.YTDLPCookiesFile)
 	mediaClient := media.New(cfg.FFMPEGBin)
 	transcriber := transcribe.NewAssemblyAIClient(cfg.AssemblyAIBaseURL, cfg.AssemblyAIApiKey, cfg.AssemblyAISpeechModel, cfg.AssemblyAIPollInterval)
 	embedder := embed.NewClient(cfg.EmbeddingsAPIURL, cfg.EmbeddingsAPIKey, cfg.EmbeddingsModel)

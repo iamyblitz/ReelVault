@@ -4,6 +4,7 @@ import "time"
 
 const (
 	PlatformInstagram = "instagram"
+	PlatformTikTok    = "tiktok"
 
 	JobKindIngest  = "ingest"
 	JobKindReindex = "reindex"
@@ -102,9 +103,15 @@ type Job struct {
 }
 
 type SearchResult struct {
-	Item    MediaItem
-	Snippet string
-	Score   float64
+	Item          MediaItem
+	Snippet       string
+	Score         float64
+	ThumbnailData []byte
+}
+
+type RecentResult struct {
+	Item          MediaItem
+	ThumbnailData []byte
 }
 
 type RAGSearchResult struct {

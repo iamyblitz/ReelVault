@@ -14,12 +14,14 @@ type Client struct {
 	binary         string
 	maxDurationSec int
 	maxSizeMB      int
+	cookiesFile    string
 }
 
 type Metadata struct {
-	Description string
-	Uploader    string
-	Timestamp   *time.Time
+	Description  string
+	Uploader     string
+	Timestamp    *time.Time
+	ThumbnailURL string
 }
 
 type Result struct {
@@ -32,10 +34,11 @@ type infoJSON struct {
 	Description string `json:"description"`
 	Uploader    string `json:"uploader"`
 	Timestamp   int64  `json:"timestamp"`
+	Thumbnail   string `json:"thumbnail"`
 }
 
-func New(binary string, maxDurationSec, maxSizeMB int) *Client {
-	return &Client{binary: binary, maxDurationSec: maxDurationSec, maxSizeMB: maxSizeMB}
+func New(binary string, maxDurationSec, maxSizeMB int, cookiesFile string) *Client {
+	return &Client{binary: binary, maxDurationSec: maxDurationSec, maxSizeMB: maxSizeMB, cookiesFile: cookiesFile}
 }
 
 func (c *Client) Download(ctx context.Context, mediaURL, dir string) (Result, error) {
@@ -46,8 +49,11 @@ func (c *Client) Download(ctx context.Context, mediaURL, dir string) (Result, er
 		"--output", output,
 		"--match-filter", fmt.Sprintf("duration <= %d", c.maxDurationSec),
 		"--max-filesize", fmt.Sprintf("%dM", c.maxSizeMB),
-		mediaURL,
 	}
+	if c.cookiesFile != "" {
+		args = append(args, "--cookies", c.cookiesFile)
+	}
+	args = append(args, mediaURL)
 
 	cmd := exec.CommandContext(ctx, c.binary, args...)
 	outputBytes, err := cmd.CombinedOutput()
@@ -97,8 +103,9 @@ func readInfoJSON(path string) (Metadata, error) {
 		return Metadata{}, err
 	}
 	meta := Metadata{
-		Description: payload.Description,
-		Uploader:    payload.Uploader,
+		Description:  payload.Description,
+		Uploader:     payload.Uploader,
+		ThumbnailURL: payload.Thumbnail,
 	}
 	if payload.Timestamp > 0 {
 		t := time.Unix(payload.Timestamp, 0).UTC()

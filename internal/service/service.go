@@ -1,8 +1,8 @@
+
 package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"mime"
@@ -21,6 +21,16 @@ import (
 	"reelvault/internal/store"
 	"reelvault/internal/transcribe"
 )
+
+const startMessage = `Привет! Я сохраняю Instagram Reels в твою личную базу знаний.
+
+Отправь мне ссылку на Reel — скачаю, расшифрую речь и сделаю AI-описание.
+
+Команды:
+/find <запрос> — поиск по смыслу в твоей коллекции
+/recent — последние сохранённые
+/item <id> — подробности о ролике
+/note <id> <текст> — добавить заметку к ролику`
 
 type Service struct {
 	cfg         config.Config
@@ -50,10 +60,11 @@ func (s *Service) HandleIncomingText(ctx context.Context, telegramUserID int64, 
 	user, err := s.store.EnsureUser(ctx, telegramUserID)
 	if err != nil {
 		return "", err
+		
 	}
 	reelURL, ok := ingest.ExtractInstagramURL(text)
 	if !ok {
-		return "Send an Instagram Reel URL or use /find, /ask, /recent, /item, /note.", nil
+		return "Отправь ссылку на Instagram Reel или используй /find, /recent, /item, /note.", nil
 	}
 	canonical, err := ingest.NormalizeInstagramURL(reelURL)
 	if err != nil {
@@ -79,6 +90,9 @@ func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, comma
 		return "", err
 	}
 	switch command {
+	case "/start"
+	:
+		return startMessage, nil
 	case "/find":
 		return s.find(ctx, user.ID, args)
 	case "/recent":
@@ -87,8 +101,6 @@ func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, comma
 		return s.item(ctx, user.ID, args)
 	case "/note":
 		return s.note(ctx, user.ID, args)
-	case "/ask":
-		return s.ask(ctx, user.ID, args)
 	default:
 		return "Unknown command.", nil
 	}
@@ -259,45 +271,6 @@ func (s *Service) find(ctx context.Context, userID, query string) (string, error
 	return strings.Join(lines, "\n\n"), nil
 }
 
-func (s *Service) ask(ctx context.Context, userID, question string) (string, error) {
-	question = strings.TrimSpace(question)
-	if question == "" {
-		return "Напиши вопрос после /ask. Например: /ask какие идеи для завтрака я сохраняла?", nil
-	}
-	embedding, err := s.embedder.Embed(ctx, question)
-	if err != nil {
-		return "", err
-	}
-	results, err := s.store.SearchRAGContext(ctx, userID, embedding, s.cfg.RAGTopK)
-	if err != nil {
-		return "", err
-	}
-	if len(results) == 0 {
-		return "Я не нашёл подходящих сохранённых Reels.", nil
-	}
-	contextResult := ai.BuildRAGContext(results, s.cfg.RAGMaxContextChars)
-	if strings.TrimSpace(contextResult.Context) == "" {
-		return "Я не нашёл подходящих сохранённых Reels.", nil
-	}
-
-	payload, err := s.llm.GenerateJSON(ctx, ai.BuildRAGAnswerPrompt(question, contextResult.Context), "rag_answer")
-	if err != nil {
-		log.Printf("rag answer failed: %v", err)
-		return fallbackRAGResults(contextResult.Sources), nil
-	}
-	var parsed struct {
-		Answer string `json:"answer"`
-	}
-	if err := json.Unmarshal(payload, &parsed); err != nil || strings.TrimSpace(parsed.Answer) == "" {
-		log.Printf("invalid rag answer: %v", err)
-		return fallbackRAGResults(contextResult.Sources), nil
-	}
-	answer := strings.TrimSpace(parsed.Answer)
-	if !containsAnySource(answer, contextResult.Sources) {
-		answer += "\n\nИсточники:\n" + formatSources(contextResult.Sources)
-	}
-	return answer, nil
-}
 
 func (s *Service) recent(ctx context.Context, userID string) (string, error) {
 	items, err := s.store.ListRecent(ctx, userID, 5)
@@ -402,26 +375,6 @@ func trimForTelegram(value string, limit int) string {
 	return value[:limit-3] + "..."
 }
 
-func fallbackRAGResults(results []domain.RAGSearchResult) string {
-	return "Я нашёл релевантные Reels, но не смог сейчас сгенерировать ответ. Вот ближайшие результаты:\n\n" + formatSources(results)
-}
-
-func formatSources(results []domain.RAGSearchResult) string {
-	lines := make([]string, 0, len(results))
-	for _, result := range results {
-		lines = append(lines, fmt.Sprintf("%s — %s", result.Item.ID, result.Item.CanonicalURL))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func containsAnySource(answer string, results []domain.RAGSearchResult) bool {
-	for _, result := range results {
-		if strings.Contains(answer, result.Item.ID) || strings.Contains(answer, result.Item.CanonicalURL) {
-			return true
-		}
-	}
-	return false
-}
 
 func backoffForAttempts(attempt int) time.Duration {
 	if attempt <= 1 {

@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS media_assets (
     video_object_key TEXT,
     audio_object_key TEXT,
     download_error TEXT,
-    file_size_bytes BIGINT NOT NULL DEFAULT 0
+    file_size_bytes BIGINT NOT NULL DEFAULT 0,
+    thumbnail_data BYTEA
 );
 
 CREATE TABLE IF NOT EXISTS transcripts (
@@ -88,7 +89,7 @@ CREATE TABLE IF NOT EXISTS user_notes (
 CREATE TABLE IF NOT EXISTS embedding_docs (
     media_item_id TEXT PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
     doc_text TEXT NOT NULL,
-    embedding VECTOR(768)
+    embedding VECTOR(1024)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -166,7 +167,7 @@ func (s *PostgresStore) EnsureUser(ctx context.Context, telegramUserID int64) (d
 	return user, nil
 }
 
-func (s *PostgresStore) CreateMediaItemIfNotExists(ctx context.Context, userID, sourceURL, canonicalURL string) (domain.MediaItem, bool, error) {
+func (s *PostgresStore) CreateMediaItemIfNotExists(ctx context.Context, userID, sourceURL, canonicalURL, platform string) (domain.MediaItem, bool, error) {
 	existing, err := s.GetMediaItemByCanonicalURL(ctx, userID, canonicalURL)
 	if err == nil {
 		return existing, true, nil
@@ -182,7 +183,7 @@ func (s *PostgresStore) CreateMediaItemIfNotExists(ctx context.Context, userID, 
 			download_status, transcript_status, index_status, text_quality
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, id, userID, domain.PlatformInstagram, sourceURL, canonicalURL, domain.DownloadStatusQueued, domain.TranscriptStatusPending, domain.IndexStatusPending, domain.TextQualityUnknown)
+	`, id, userID, platform, sourceURL, canonicalURL, domain.DownloadStatusQueued, domain.TranscriptStatusPending, domain.IndexStatusPending, domain.TextQualityUnknown)
 	if err != nil {
 		return domain.MediaItem{}, false, fmt.Errorf("insert media item: %w", err)
 	}
@@ -357,6 +358,26 @@ func (s *PostgresStore) MarkDownloadFailed(ctx context.Context, mediaItemID stri
 	return err
 }
 
+func (s *PostgresStore) GetThumbnailData(ctx context.Context, mediaItemID string) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `
+		SELECT thumbnail_data FROM media_assets WHERE media_item_id = $1
+	`, mediaItemID).Scan(&data)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (s *PostgresStore) SaveThumbnailData(ctx context.Context, mediaItemID string, data []byte) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO media_assets (media_item_id, thumbnail_data)
+		VALUES ($1, $2)
+		ON CONFLICT (media_item_id) DO UPDATE SET thumbnail_data = EXCLUDED.thumbnail_data
+	`, mediaItemID, data)
+	return err
+}
+
 func (s *PostgresStore) SaveAudioObjectKey(ctx context.Context, mediaItemID, audioObjectKey string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO media_assets (media_item_id, audio_object_key)
@@ -482,10 +503,12 @@ func (s *PostgresStore) SearchSimilar(ctx context.Context, userID string, embedd
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+mediaItemColumnsM+`,
 		       LEFT(COALESCE(t.full_text, m.platform_caption, e.doc_text), 220),
-		       1 - (e.embedding <=> $2::vector) AS score
+		       1 - (e.embedding <=> $2::vector) AS score,
+		       a.thumbnail_data
 		FROM embedding_docs AS e
 		JOIN media_items AS m ON m.id = e.media_item_id
 		LEFT JOIN transcripts AS t ON t.media_item_id = m.id
+		LEFT JOIN media_assets AS a ON a.media_item_id = m.id
 		WHERE m.user_id = $1
 		ORDER BY e.embedding <=> $2::vector
 		LIMIT $3
@@ -500,17 +523,19 @@ func (s *PostgresStore) SearchSimilar(ctx context.Context, userID string, embedd
 		var item domain.MediaItem
 		var snippet sql.NullString
 		var score float64
+		var thumbnail []byte
 		scan := newMediaItemScan(&item)
 		dest := scan.dest()
-		dest = append(dest, &snippet, &score)
+		dest = append(dest, &snippet, &score, &thumbnail)
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		scan.finish()
 		results = append(results, domain.SearchResult{
-			Item:    item,
-			Snippet: snippet.String,
-			Score:   score,
+			Item:          item,
+			Snippet:       snippet.String,
+			Score:         score,
+			ThumbnailData: thumbnail,
 		})
 	}
 	return results, rows.Err()
@@ -555,12 +580,13 @@ func (s *PostgresStore) SearchRAGContext(ctx context.Context, userID string, emb
 	return results, rows.Err()
 }
 
-func (s *PostgresStore) ListRecent(ctx context.Context, userID string, limit int) ([]domain.MediaItem, error) {
+func (s *PostgresStore) ListRecent(ctx context.Context, userID string, limit int) ([]domain.RecentResult, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT `+mediaItemColumns+`
-		FROM media_items
-		WHERE user_id = $1
-		ORDER BY created_at DESC
+		SELECT `+mediaItemColumnsM+`, a.thumbnail_data
+		FROM media_items AS m
+		LEFT JOIN media_assets AS a ON a.media_item_id = m.id
+		WHERE m.user_id = $1
+		ORDER BY m.created_at DESC
 		LIMIT $2
 	`, userID, limit)
 	if err != nil {
@@ -568,15 +594,19 @@ func (s *PostgresStore) ListRecent(ctx context.Context, userID string, limit int
 	}
 	defer rows.Close()
 
-	var items []domain.MediaItem
+	var results []domain.RecentResult
 	for rows.Next() {
-		item, err := scanMediaItem(rows)
-		if err != nil {
+		var item domain.MediaItem
+		var thumbnail []byte
+		scan := newMediaItemScan(&item)
+		dest := append(scan.dest(), &thumbnail)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		items = append(items, item)
+		scan.finish()
+		results = append(results, domain.RecentResult{Item: item, ThumbnailData: thumbnail})
 	}
-	return items, rows.Err()
+	return results, rows.Err()
 }
 
 func (s *PostgresStore) SaveUserNote(ctx context.Context, userID, mediaItemID, text string) error {

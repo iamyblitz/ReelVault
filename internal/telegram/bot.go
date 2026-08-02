@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +61,18 @@ func (b *Bot) HandleWebhook(ctx context.Context, w http.ResponseWriter, r *http.
 		return nil
 	}
 
-	text := strings.TrimSpace(update.Message.Text)
+	// Process and reply in the background with a fresh context. The HTTP
+	// request context is tied to Telegram's connection and is cancelled as
+	// soon as we return 200 OK, so it cannot be used for outbound calls.
+	go b.process(update.Message)
+	return nil
+}
+
+func (b *Bot) process(message *Message) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	text := strings.TrimSpace(message.Text)
 	var reply string
 	var err error
 	if strings.HasPrefix(text, "/") {
@@ -68,14 +82,58 @@ func (b *Bot) HandleWebhook(ctx context.Context, w http.ResponseWriter, r *http.
 		if len(parts) == 2 {
 			args = parts[1]
 		}
-		reply, err = b.service.HandleCommand(ctx, update.Message.From.ID, command, args)
+		reply, err = b.service.HandleCommand(ctx, message.From.ID, command, args)
 	} else {
-		reply, err = b.service.HandleIncomingText(ctx, update.Message.From.ID, text)
+		reply, err = b.service.HandleIncomingText(ctx, message.From.ID, text)
 	}
 	if err != nil {
-		reply = "Error: " + err.Error()
+		reply = "Ошибка: " + err.Error()
 	}
-	return b.SendMessage(ctx, update.Message.Chat.ID, reply)
+	if err := b.SendMessage(ctx, message.Chat.ID, reply); err != nil {
+		log.Printf("send response: %v", err)
+	}
+}
+
+func (b *Bot) SendPhoto(ctx context.Context, chatID int64, data []byte, caption string) error {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	_ = w.WriteField("chat_id", strconv.FormatInt(chatID, 10))
+	if caption != "" {
+		_ = w.WriteField("caption", trimCaption(caption))
+	}
+	fw, err := w.CreateFormFile("photo", "thumbnail.jpg")
+	if err != nil {
+		return err
+	}
+	if _, err := fw.Write(data); err != nil {
+		return err
+	}
+	w.Close()
+
+	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendPhoto", b.token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("sendPhoto status %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+// Telegram caption limit is 1024 chars.
+func trimCaption(s string) string {
+	if len(s) <= 1024 {
+		return s
+	}
+	return s[:1021] + "..."
 }
 
 func (b *Bot) SendMessage(ctx context.Context, chatID int64, text string) error {

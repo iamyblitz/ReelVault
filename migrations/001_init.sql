@@ -49,12 +49,12 @@ CREATE TABLE IF NOT EXISTS user_notes (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- v1 assumes local Ollama nomic-embed-text (768 dims) by default.
+-- Uses jina-embeddings-v3 (1024 dims) by default.
 -- If you change the embeddings model/provider, update this dimension consistently.
 CREATE TABLE IF NOT EXISTS embedding_docs (
     media_item_id TEXT PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
     doc_text TEXT NOT NULL,
-    embedding VECTOR(768)
+    embedding VECTOR(1024)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
