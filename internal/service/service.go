@@ -35,6 +35,13 @@ const startMessage = `Привет! Я сохраняю Instagram Reels и TikTo
 /tag <хештег> — ролики по хештегу
 /retry <id> — повторно обработать ролик, если он не обработался`
 
+// Notifier sends a text message to a user's Telegram chat. Implemented by
+// *telegram.Bot; defined here (rather than imported) so this package does
+// not depend on the telegram package.
+type Notifier interface {
+	Notify(ctx context.Context, telegramUserID int64, text string) error
+}
+
 type Service struct {
 	cfg         config.Config
 	store       *store.PostgresStore
@@ -44,6 +51,7 @@ type Service struct {
 	transcriber *transcribe.AssemblyAIClient
 	embedder    *embed.Client
 	llm         ai.LLMClient
+	notifier    Notifier
 }
 
 func New(cfg config.Config, pgStore *store.PostgresStore, objectStorage *store.ObjectStorage, downloaderClient *downloader.Client, mediaClient *media.Client, transcriber *transcribe.AssemblyAIClient, embedder *embed.Client, llm ai.LLMClient) *Service {
@@ -56,6 +64,26 @@ func New(cfg config.Config, pgStore *store.PostgresStore, objectStorage *store.O
 		transcriber: transcriber,
 		embedder:    embedder,
 		llm:         llm,
+	}
+}
+
+// SetNotifier wires up outbound Telegram notifications. Optional: if never
+// called, processing simply skips notifying users.
+func (s *Service) SetNotifier(n Notifier) {
+	s.notifier = n
+}
+
+func (s *Service) notify(ctx context.Context, userID, text string) {
+	if s.notifier == nil {
+		return
+	}
+	telegramUserID, err := s.store.GetTelegramUserID(ctx, userID)
+	if err != nil {
+		log.Printf("notify: resolve telegram user for %s: %v", userID, err)
+		return
+	}
+	if err := s.notifier.Notify(ctx, telegramUserID, text); err != nil {
+		log.Printf("notify: send to user %s: %v", userID, err)
 	}
 }
 
@@ -141,6 +169,7 @@ func (s *Service) processIngestJob(ctx context.Context, job domain.Job) error {
 		if embedErr := s.processReindexJob(ctx, item.ID); embedErr != nil {
 			log.Printf("reindex bookmark-only item %s: %v", item.ID, embedErr)
 		}
+		s.notify(ctx, item.UserID, fmt.Sprintf("⚠️ Не удалось скачать ролик %s. Сохранён как закладка — попробуй /retry %s.", item.ID, item.ID))
 		return nil
 	}
 
@@ -196,7 +225,11 @@ func (s *Service) processIngestJob(ctx context.Context, job domain.Job) error {
 		log.Printf("llm enrichment failed for item %s: %v", item.ID, err)
 	}
 
-	return s.processReindexJob(ctx, item.ID)
+	if err := s.processReindexJob(ctx, item.ID); err != nil {
+		return err
+	}
+	s.notify(ctx, item.UserID, fmt.Sprintf("✅ Обработка завершена: %s\nПодробности: /item %s", item.ID, item.ID))
+	return nil
 }
 
 func (s *Service) enrichItem(ctx context.Context, mediaItemID, transcript string) error {

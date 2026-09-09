@@ -169,6 +169,14 @@ func (s *PostgresStore) EnsureUser(ctx context.Context, telegramUserID int64) (d
 	return user, nil
 }
 
+func (s *PostgresStore) GetTelegramUserID(ctx context.Context, userID string) (int64, error) {
+	var telegramUserID int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT telegram_user_id FROM users WHERE id = $1
+	`, userID).Scan(&telegramUserID)
+	return telegramUserID, err
+}
+
 func (s *PostgresStore) CreateMediaItemIfNotExists(ctx context.Context, userID, sourceURL, canonicalURL, platform string) (domain.MediaItem, bool, error) {
 	existing, err := s.GetMediaItemByCanonicalURL(ctx, userID, canonicalURL)
 	if err == nil {

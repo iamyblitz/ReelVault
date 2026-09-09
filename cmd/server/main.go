@@ -61,6 +61,7 @@ func main() {
 
 	appService := service.New(cfg, pgStore, objectStorage, downloaderClient, mediaClient, transcriber, embedder, llmClient)
 	telegramBot := telegram.NewBot(cfg.TelegramBotToken, appService)
+	appService.SetNotifier(telegramBot)
 	jobRunner := jobs.NewRunner(cfg.JobPollInterval, cfg.WorkerConcurrency, pgStore, appService)
 
 	go jobRunner.Run(ctx)

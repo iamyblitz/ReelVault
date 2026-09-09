@@ -136,6 +136,12 @@ func trimCaption(s string) string {
 	return s[:1021] + "..."
 }
 
+// Notify implements service.Notifier. In Telegram private chats the chat ID
+// equals the user's ID, so a saved telegram_user_id doubles as a chat_id.
+func (b *Bot) Notify(ctx context.Context, telegramUserID int64, text string) error {
+	return b.SendMessage(ctx, telegramUserID, text)
+}
+
 func (b *Bot) SendMessage(ctx context.Context, chatID int64, text string) error {
 	payload, err := json.Marshal(map[string]any{
 		"chat_id": chatID,
