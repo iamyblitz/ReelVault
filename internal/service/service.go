@@ -22,9 +22,9 @@ import (
 	"reelvault/internal/transcribe"
 )
 
-const startMessage = `Привет! Я сохраняю Instagram Reels в твою личную базу знаний.
+const startMessage = `Привет! Я сохраняю Instagram Reels и TikTok в твою личную базу знаний.
 
-Отправь мне ссылку на Reel — скачаю, расшифрую речь и сделаю AI-описание.
+Отправь мне ссылку на Reel или TikTok-видео — скачаю, расшифрую речь и сделаю AI-описание.
 
 Команды:
 /find <запрос> — поиск по смыслу в твоей коллекции
@@ -62,16 +62,12 @@ func (s *Service) HandleIncomingText(ctx context.Context, telegramUserID int64, 
 		return "", err
 		
 	}
-	reelURL, ok := ingest.ExtractInstagramURL(text)
+	sourceURL, canonical, platform, ok := ingest.ExtractAndNormalize(text)
 	if !ok {
-		return "Отправь ссылку на Instagram Reel или используй /find, /recent, /item, /note.", nil
-	}
-	canonical, err := ingest.NormalizeInstagramURL(reelURL)
-	if err != nil {
-		return "", err
+		return "Отправь ссылку на Instagram Reel или TikTok или используй /find, /recent, /item, /note.", nil
 	}
 
-	item, exists, err := s.store.CreateMediaItemIfNotExists(ctx, user.ID, reelURL, canonical)
+	item, exists, err := s.store.CreateMediaItemIfNotExists(ctx, user.ID, sourceURL, canonical, platform)
 	if err != nil {
 		return "", err
 	}
@@ -90,8 +86,7 @@ func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, comma
 		return "", err
 	}
 	switch command {
-	case "/start"
-	:
+	case "/start":
 		return startMessage, nil
 	case "/find":
 		return s.find(ctx, user.ID, args)
@@ -281,7 +276,8 @@ func (s *Service) recent(ctx context.Context, userID string) (string, error) {
 		return "No saved reels yet.", nil
 	}
 	lines := []string{"Recent items:"}
-	for _, item := range items {
+	for _, result := range items {
+		item := result.Item
 		lines = append(lines, fmt.Sprintf(
 			"%s | %s / %s / %s\n%s",
 			item.ID,
