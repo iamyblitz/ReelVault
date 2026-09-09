@@ -30,7 +30,9 @@ const startMessage = `Привет! Я сохраняю Instagram Reels и TikTo
 /find <запрос> — поиск по смыслу в твоей коллекции
 /recent — последние сохранённые
 /item <id> — подробности о ролике
-/note <id> <текст> — добавить заметку к ролику`
+/note <id> <текст> — добавить заметку к ролику
+/tags — список твоих хештегов
+/tag <хештег> — ролики по хештегу`
 
 type Service struct {
 	cfg         config.Config
@@ -96,6 +98,10 @@ func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, comma
 		return s.item(ctx, user.ID, args)
 	case "/note":
 		return s.note(ctx, user.ID, args)
+	case "/tags":
+		return s.tags(ctx, user.ID)
+	case "/tag":
+		return s.byTag(ctx, user.ID, args)
 	default:
 		return "Unknown command.", nil
 	}
@@ -135,7 +141,8 @@ func (s *Service) processIngestJob(ctx context.Context, job domain.Job) error {
 		return nil
 	}
 
-	if err := s.store.UpdateMediaMetadata(ctx, item.ID, downloadResult.Metadata.Uploader, downloadResult.Metadata.Description, downloadResult.Metadata.Timestamp); err != nil {
+	hashtags := ingest.ExtractHashtags(downloadResult.Metadata.Description)
+	if err := s.store.UpdateMediaMetadata(ctx, item.ID, downloadResult.Metadata.Uploader, downloadResult.Metadata.Description, downloadResult.Metadata.Timestamp, hashtags); err != nil {
 		return err
 	}
 
@@ -319,6 +326,13 @@ func (s *Service) item(ctx context.Context, userID, mediaItemID string) (string,
 	if len(item.Topics) > 0 {
 		lines = append(lines, "Topics: "+strings.Join(item.Topics, ", "))
 	}
+	if len(item.Hashtags) > 0 {
+		tagLine := make([]string, len(item.Hashtags))
+		for i, tag := range item.Hashtags {
+			tagLine[i] = "#" + tag
+		}
+		lines = append(lines, "Hashtags: "+strings.Join(tagLine, " "))
+	}
 	if item.ContentType != "" {
 		lines = append(lines, "Content type: "+item.ContentType)
 	}
@@ -326,6 +340,49 @@ func (s *Service) item(ctx context.Context, userID, mediaItemID string) (string,
 		lines = append(lines, "Language: "+item.Language)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Service) tags(ctx context.Context, userID string) (string, error) {
+	counts, err := s.store.ListHashtags(ctx, userID, 30)
+	if err != nil {
+		return "", err
+	}
+	if len(counts) == 0 {
+		return "Хештегов пока нет. Они распознаются автоматически из подписи к ролику.", nil
+	}
+	lines := []string{"Хештеги:"}
+	for _, c := range counts {
+		lines = append(lines, fmt.Sprintf("#%s (%d)", c.Tag, c.Count))
+	}
+	lines = append(lines, "", "Используй /tag <хештег>, чтобы посмотреть ролики.")
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Service) byTag(ctx context.Context, userID, args string) (string, error) {
+	tag := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(args), "#"))
+	if tag == "" {
+		return "Usage: /tag <хештег>", nil
+	}
+	items, err := s.store.SearchByHashtag(ctx, userID, tag, 10)
+	if err != nil {
+		return "", err
+	}
+	if len(items) == 0 {
+		return fmt.Sprintf("Ничего не найдено по хештегу #%s.", tag), nil
+	}
+	lines := []string{fmt.Sprintf("По хештегу #%s:", tag)}
+	for _, result := range items {
+		item := result.Item
+		lines = append(lines, fmt.Sprintf(
+			"%s | %s / %s / %s\n%s",
+			item.ID,
+			item.DownloadStatus,
+			item.TranscriptStatus,
+			item.IndexStatus,
+			item.CanonicalURL,
+		))
+	}
+	return strings.Join(lines, "\n\n"), nil
 }
 
 func (s *Service) note(ctx context.Context, userID, args string) (string, error) {

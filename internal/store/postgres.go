@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS media_items (
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS summary TEXT;
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS key_points JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS topics TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE media_items ADD COLUMN IF NOT EXISTS hashtags TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS content_type TEXT;
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS language TEXT;
 ALTER TABLE media_items ADD COLUMN IF NOT EXISTS quality_score DOUBLE PRECISION;
@@ -107,16 +108,17 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_media_items_topics ON media_items USING GIN (topics);
+CREATE INDEX IF NOT EXISTS idx_media_items_hashtags ON media_items USING GIN (hashtags);
 CREATE INDEX IF NOT EXISTS idx_media_items_content_type ON media_items (content_type);`
 
 const mediaItemColumns = `id, user_id, platform, source_url, canonical_url, creator_handle, published_at,
 		       platform_caption, download_status, transcript_status, index_status, text_quality,
-		       summary, key_points::text, array_to_json(topics)::text, content_type, language, quality_score,
+		       summary, key_points::text, array_to_json(topics)::text, array_to_json(hashtags)::text, content_type, language, quality_score,
 		       ai_metadata::text, enriched_at, created_at, updated_at`
 
 const mediaItemColumnsM = `m.id, m.user_id, m.platform, m.source_url, m.canonical_url, m.creator_handle, m.published_at,
 		       m.platform_caption, m.download_status, m.transcript_status, m.index_status, m.text_quality,
-		       m.summary, m.key_points::text, array_to_json(m.topics)::text, m.content_type, m.language, m.quality_score,
+		       m.summary, m.key_points::text, array_to_json(m.topics)::text, array_to_json(m.hashtags)::text, m.content_type, m.language, m.quality_score,
 		       m.ai_metadata::text, m.enriched_at, m.created_at, m.updated_at`
 
 type PostgresStore struct {
@@ -305,15 +307,22 @@ func (s *PostgresStore) RetryJob(ctx context.Context, jobID string) error {
 	return err
 }
 
-func (s *PostgresStore) UpdateMediaMetadata(ctx context.Context, mediaItemID, creatorHandle, platformCaption string, publishedAt *time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+func (s *PostgresStore) UpdateMediaMetadata(ctx context.Context, mediaItemID, creatorHandle, platformCaption string, publishedAt *time.Time, hashtags []string) error {
+	hashtagsJSON, err := json.Marshal(hashtags)
+	if err != nil {
+		return fmt.Errorf("marshal hashtags: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
 		UPDATE media_items
 		SET creator_handle = COALESCE(NULLIF($2, ''), creator_handle),
 		    platform_caption = COALESCE(NULLIF($3, ''), platform_caption),
 		    published_at = COALESCE($4, published_at),
+		    hashtags = CASE WHEN jsonb_array_length($5::jsonb) > 0
+		                    THEN (SELECT array_agg(value) FROM jsonb_array_elements_text($5::jsonb) AS tag(value))
+		                    ELSE hashtags END,
 		    updated_at = NOW()
 		WHERE id = $1
-	`, mediaItemID, creatorHandle, platformCaption, publishedAt)
+	`, mediaItemID, creatorHandle, platformCaption, publishedAt, string(hashtagsJSON))
 	return err
 }
 
@@ -609,6 +618,60 @@ func (s *PostgresStore) ListRecent(ctx context.Context, userID string, limit int
 	return results, rows.Err()
 }
 
+func (s *PostgresStore) ListHashtags(ctx context.Context, userID string, limit int) ([]domain.HashtagCount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT tag, COUNT(*) AS cnt
+		FROM media_items, UNNEST(hashtags) AS tag
+		WHERE user_id = $1
+		GROUP BY tag
+		ORDER BY cnt DESC, tag ASC
+		LIMIT $2
+	`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []domain.HashtagCount
+	for rows.Next() {
+		var hc domain.HashtagCount
+		if err := rows.Scan(&hc.Tag, &hc.Count); err != nil {
+			return nil, err
+		}
+		results = append(results, hc)
+	}
+	return results, rows.Err()
+}
+
+func (s *PostgresStore) SearchByHashtag(ctx context.Context, userID, hashtag string, limit int) ([]domain.RecentResult, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+mediaItemColumnsM+`, a.thumbnail_data
+		FROM media_items AS m
+		LEFT JOIN media_assets AS a ON a.media_item_id = m.id
+		WHERE m.user_id = $1 AND $2 = ANY(m.hashtags)
+		ORDER BY m.created_at DESC
+		LIMIT $3
+	`, userID, hashtag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var results []domain.RecentResult
+	for rows.Next() {
+		var item domain.MediaItem
+		var thumbnail []byte
+		scan := newMediaItemScan(&item)
+		dest := append(scan.dest(), &thumbnail)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		scan.finish()
+		results = append(results, domain.RecentResult{Item: item, ThumbnailData: thumbnail})
+	}
+	return results, rows.Err()
+}
+
 func (s *PostgresStore) SaveUserNote(ctx context.Context, userID, mediaItemID, text string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO user_notes (id, media_item_id, user_id, text)
@@ -652,6 +715,7 @@ type mediaItemScan struct {
 	summary       sql.NullString
 	keyPointsJSON sql.NullString
 	topicsJSON    sql.NullString
+	hashtagsJSON  sql.NullString
 	contentType   sql.NullString
 	language      sql.NullString
 	qualityScore  sql.NullFloat64
@@ -668,7 +732,7 @@ func (m *mediaItemScan) dest() []any {
 		&m.item.ID, &m.item.UserID, &m.item.Platform, &m.item.SourceURL, &m.item.CanonicalURL,
 		&m.creatorHandle, &m.publishedAt, &m.caption, &m.item.DownloadStatus,
 		&m.item.TranscriptStatus, &m.item.IndexStatus, &m.item.TextQuality,
-		&m.summary, &m.keyPointsJSON, &m.topicsJSON, &m.contentType, &m.language, &m.qualityScore,
+		&m.summary, &m.keyPointsJSON, &m.topicsJSON, &m.hashtagsJSON, &m.contentType, &m.language, &m.qualityScore,
 		&m.metadataJSON, &m.enrichedAt, &m.item.CreatedAt, &m.item.UpdatedAt,
 	}
 }
@@ -682,6 +746,7 @@ func (m *mediaItemScan) finish() {
 	m.item.Summary = m.summary.String
 	m.item.KeyPoints = decodeStringSlice(m.keyPointsJSON.String)
 	m.item.Topics = decodeStringSlice(m.topicsJSON.String)
+	m.item.Hashtags = decodeStringSlice(m.hashtagsJSON.String)
 	m.item.ContentType = m.contentType.String
 	m.item.Language = m.language.String
 	if m.qualityScore.Valid {

@@ -56,6 +56,7 @@ type MediaItem struct {
 	Summary          string
 	KeyPoints        []string
 	Topics           []string
+	Hashtags         []string
 	ContentType      string
 	Language         string
 	QualityScore     *float64
@@ -112,6 +113,11 @@ type SearchResult struct {
 type RecentResult struct {
 	Item          MediaItem
 	ThumbnailData []byte
+}
+
+type HashtagCount struct {
+	Tag   string
+	Count int
 }
 
 type RAGSearchResult struct {
