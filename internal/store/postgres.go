@@ -307,6 +307,19 @@ func (s *PostgresStore) RetryJob(ctx context.Context, jobID string) error {
 	return err
 }
 
+func (s *PostgresStore) ResetForRetry(ctx context.Context, mediaItemID string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE media_items
+		SET download_status = $2,
+		    transcript_status = $3,
+		    index_status = $4,
+		    text_quality = $5,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, mediaItemID, domain.DownloadStatusQueued, domain.TranscriptStatusPending, domain.IndexStatusPending, domain.TextQualityUnknown)
+	return err
+}
+
 func (s *PostgresStore) UpdateMediaMetadata(ctx context.Context, mediaItemID, creatorHandle, platformCaption string, publishedAt *time.Time, hashtags []string) error {
 	hashtagsJSON, err := json.Marshal(hashtags)
 	if err != nil {

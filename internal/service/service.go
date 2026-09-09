@@ -32,7 +32,8 @@ const startMessage = `Привет! Я сохраняю Instagram Reels и TikTo
 /item <id> — подробности о ролике
 /note <id> <текст> — добавить заметку к ролику
 /tags — список твоих хештегов
-/tag <хештег> — ролики по хештегу`
+/tag <хештег> — ролики по хештегу
+/retry <id> — повторно обработать ролик, если он не обработался`
 
 type Service struct {
 	cfg         config.Config
@@ -102,6 +103,8 @@ func (s *Service) HandleCommand(ctx context.Context, telegramUserID int64, comma
 		return s.tags(ctx, user.ID)
 	case "/tag":
 		return s.byTag(ctx, user.ID, args)
+	case "/retry":
+		return s.retry(ctx, user.ID, args)
 	default:
 		return "Unknown command.", nil
 	}
@@ -339,6 +342,11 @@ func (s *Service) item(ctx context.Context, userID, mediaItemID string) (string,
 	if item.Language != "" {
 		lines = append(lines, "Language: "+item.Language)
 	}
+	if item.DownloadStatus == domain.DownloadStatusBookmarkOnly ||
+		item.TranscriptStatus == domain.TranscriptStatusFailed ||
+		item.IndexStatus == domain.IndexStatusFailed {
+		lines = append(lines, fmt.Sprintf("Обработка не завершилась — попробуй /retry %s", item.ID))
+	}
 	return strings.Join(lines, "\n"), nil
 }
 
@@ -383,6 +391,33 @@ func (s *Service) byTag(ctx context.Context, userID, args string) (string, error
 		))
 	}
 	return strings.Join(lines, "\n\n"), nil
+}
+
+func (s *Service) retry(ctx context.Context, userID, mediaItemID string) (string, error) {
+	mediaItemID = strings.TrimSpace(mediaItemID)
+	if mediaItemID == "" {
+		return "Использование: /retry <id>", nil
+	}
+	item, err := s.store.GetMediaItem(ctx, mediaItemID)
+	if err != nil {
+		return "", err
+	}
+	if item.UserID != userID {
+		return "Ролик не найден.", nil
+	}
+	failed := item.DownloadStatus == domain.DownloadStatusBookmarkOnly ||
+		item.TranscriptStatus == domain.TranscriptStatusFailed ||
+		item.IndexStatus == domain.IndexStatusFailed
+	if !failed {
+		return fmt.Sprintf("У ролика %s нет ошибок обработки (%s / %s / %s), повторно обрабатывать нечего.", item.ID, item.DownloadStatus, item.TranscriptStatus, item.IndexStatus), nil
+	}
+	if err := s.store.ResetForRetry(ctx, item.ID); err != nil {
+		return "", err
+	}
+	if err := s.store.EnqueueJob(ctx, item.ID, domain.JobKindIngest); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Ролик %s поставлен в очередь на повторную обработку.", item.ID), nil
 }
 
 func (s *Service) note(ctx context.Context, userID, args string) (string, error) {
